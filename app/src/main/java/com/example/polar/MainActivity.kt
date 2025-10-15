@@ -4,6 +4,7 @@ package com.example.polar
 import android.Manifest
 import android.os.Build
 import android.os.Bundle
+import android.speech.tts.TextToSpeech
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -14,8 +15,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.polar.androidcommunications.api.ble.model.DisInfo
+import kotlinx.coroutines.delay
+import java.util.Locale
 import com.polar.sdk.api.PolarBleApi
 import com.polar.sdk.api.PolarBleApi.PolarBleSdkFeature
 import com.polar.sdk.api.PolarBleApiCallback
@@ -32,6 +37,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var api: PolarBleApi
     private val disposables = CompositeDisposable()
     private var hrDisposable: Disposable? = null
+    private lateinit var tts: TextToSpeech
 
     // あなたのH10のIDに置き換え
     private val deviceId = "E3606A21"
@@ -55,6 +61,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // TTS初期化
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts.language = Locale.JAPANESE
+            }
+        }
 
         api = PolarBleApiDefaultImpl.defaultImplementation(
             applicationContext,
@@ -90,6 +103,24 @@ class MainActivity : ComponentActivity() {
             var connecting by remember { mutableStateOf(false) }
             var connected by remember { mutableStateOf(false) }
             var errorText by remember { mutableStateOf<String?>(null) }
+            var selectedPattern by remember { mutableStateOf<Int?>(null) }
+            var isReading by remember { mutableStateOf(false) }
+
+            // 読み上げロジック
+            fun speak(hr: Int, pattern: Int) {
+                val text = when(pattern) {
+                    1 -> "今の心拍数は${hr}です"
+                    2 -> "今の心拍数は${hr - 10}です"
+                    3 -> "今の心拍数は${hr + 10}です"
+                    4 -> "目標心拍まであと${178 - hr}です"
+                    5 -> "目標心拍まであと${178 - (hr + 10)}です"
+                    6 -> "目標心拍まであと${178 - (hr - 10)}です"
+                    else -> ""
+                }
+                if (text.isNotEmpty()) {
+                    tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, null)
+                }
+            }
 
             fun start() {
                 ensureBtPermissions()
@@ -145,23 +176,90 @@ class MainActivity : ComponentActivity() {
                 connecting = false
             }
 
+            // 5秒タイマー（読み上げセッション中のみ動作）
+            LaunchedEffect(isReading, connected) {
+                while (isReading && connected) {
+                    val currentHr = hr
+                    val pattern = selectedPattern
+                    if (currentHr != null && pattern != null) {
+                        speak(currentHr, pattern)
+                    }
+                    delay(5000)
+                }
+            }
+
+            // 接続切断の監視
+            LaunchedEffect(connected) {
+                if (!connected && isReading) {
+                    // 接続が切れたら読み上げ終了メッセージ
+                    tts.speak("接続が切れました", TextToSpeech.QUEUE_FLUSH, null, null)
+                    isReading = false
+                    selectedPattern = null
+                }
+            }
 
             Box(
-                modifier = Modifier.fillMaxSize().padding(24.dp),
+                modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                // 心拍数を画面いっぱいに表示（パターン選択後のみ）
+                val currentHr = hr
+                if (connected && currentHr != null && selectedPattern != null) {
+                    val displayHr = when(selectedPattern) {
+                        1 -> currentHr
+                        2 -> currentHr - 10
+                        3 -> currentHr + 10
+                        4 -> currentHr
+                        5 -> currentHr + 10
+                        6 -> currentHr - 10
+                        else -> currentHr
+                    }
+                    Text(
+                        text = "$displayHr",
+                        fontSize = 200.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                } else {
+                    // 未接続時・接続中・エラー時のメッセージ
                     Text(
                         text = when {
                             errorText != null -> "エラー: $errorText"
                             connecting -> "接続中..."
-                            connected -> "現在の心拍: ${hr ?: "-"} bpm"
+                            connected -> "数字を選択してください"
                             else -> "未接続です"
-                        }
+                        },
+                        fontSize = 24.sp
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(onClick = { start() }, enabled = !connecting) { Text("接続開始") }
+                }
+
+                // ボタンを画面下部に配置
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (!connected) {
+                        // 未接続時: 接続開始・切断ボタン
+                        Button(onClick = { start() }, enabled = !connecting && !connected) { Text("接続開始") }
                         Button(onClick = { stop() }, enabled = connected || connecting) { Text("切断") }
+                    } else if (!isReading) {
+                        // 接続済み & 読み上げ未開始: パターン選択ボタン（1-6）
+                        Button(onClick = { selectedPattern = 1; isReading = true }) { Text("1") }
+                        Button(onClick = { selectedPattern = 2; isReading = true }) { Text("2") }
+                        Button(onClick = { selectedPattern = 3; isReading = true }) { Text("3") }
+                        Button(onClick = { selectedPattern = 4; isReading = true }) { Text("4") }
+                        Button(onClick = { selectedPattern = 5; isReading = true }) { Text("5") }
+                        Button(onClick = { selectedPattern = 6; isReading = true }) { Text("6") }
+                    } else {
+                        // 読み上げ中: 終了ボタン
+                        Button(onClick = {
+                            isReading = false
+                            selectedPattern = null
+                            tts.stop()
+                        }) {
+                            Text("終了")
+                        }
                     }
                 }
             }
@@ -172,5 +270,11 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         disposables.clear()
         api.shutDown() // リソース解放（APIに明記） :contentReference[oaicite:7]{index=7}
+
+        // TTS破棄
+        if (::tts.isInitialized) {
+            tts.stop()
+            tts.shutdown()
+        }
     }
 }
